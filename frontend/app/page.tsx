@@ -467,7 +467,7 @@ export default function Home() {
 
   const [viewerPage, setViewerPage] = useState<number | null>(null);
   const [lastPage, setLastPage] = useState<number>(1);
-
+  const [cloudPdfUrl, setCloudPdfUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
@@ -866,6 +866,16 @@ export default function Home() {
     setRetestAnswers({});
     setLastPage(savedPage);
     setViewerPage(splitDesk && session.indexedDoc ? savedPage : null);
+    setCloudPdfUrl(null);
+    if (supabase && user && session.indexedDoc) {
+      const storagePath = `${user.id}/${session.id}.pdf`;
+      supabase.storage
+        .from("pdfs")
+        .createSignedUrl(storagePath, 3600)
+        .then(({ data }) => {
+          if (data?.signedUrl) setCloudPdfUrl(data.signedUrl);
+        });
+    }
     setActiveTab("chat");
     setSidebarOpen(false);
   };
@@ -993,6 +1003,19 @@ export default function Home() {
           pages: data.pages_extracted,
           chunks: data.chunks_created,
         });
+        if (supabase && user) {
+          const storagePath = `${user.id}/${targetSessionId}.pdf`;
+          await supabase.storage.from("pdfs").upload(storagePath, selectedFile, {
+            upsert: true,
+            contentType: "application/pdf",
+          });
+          const { data: signed } = await supabase.storage
+            .from("pdfs")
+            .createSignedUrl(storagePath, 3600);
+          setCloudPdfUrl(signed?.signedUrl || null);
+        } else {
+          setCloudPdfUrl(null);
+        }
         setSelectedFile(null);
         setLastPage(1);
         setUploadStatus({ type: "success", text: `Ready — ${data.pages_extracted} pages added.` });
@@ -1309,9 +1332,9 @@ export default function Home() {
   };
 
   // Direct PDF Highlight-and-Ask viewer using react-pdf (PDF.js)
-  const PdfPaneBody = (pageToShow: number) => (
+const PdfPaneBody = (pageToShow: number) => (
     <PdfHighlightViewer
-      url={`${API_BASE_URL}/api/pdf/${getSessionId()}`}
+      url={cloudPdfUrl || `${API_BASE_URL}/api/pdf/${getSessionId()}`}
       pageNumber={pageToShow}
       onExplain={(snippet) =>
         sendQuestion(`Explain this excerpt from page ${pageToShow}: "${snippet}"`)
