@@ -399,8 +399,7 @@ export default function Home() {
   // Optional Supabase Auth + Synced Study Stats
   const [user, setUser] = useState<User | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authMode, setAuthMode] = useState<"signin" | "signup">("signin");
-  const [authEmail, setAuthEmail] = useState("");
+  const [authMode, setAuthMode] = useState<"signin" | "signup" | "forgot">("signin");  const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
   const [authMessage, setAuthMessage] = useState<{ type: "error" | "success"; text: string } | null>(null);
@@ -547,55 +546,138 @@ export default function Home() {
   }, []);
 
   // Load Supabase Auth session & cloud data when signed in
-  const loadCloudData = useCallback(async (activeUser: User) => {
-    if (!supabase) return;
-    const today = getTodayIso();
+ const loadCloudData = useCallback(
+    async (activeUser: User) => {
+      if (!supabase) return;
+      const today = getTodayIso();
 
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("streak_count, focus_minutes_today, total_focus_minutes, last_study_date")
-      .eq("id", activeUser.id)
-      .maybeSingle();
-
-    if (profile) {
-      const loaded: StudyStats = {
-        streakCount: profile.streak_count || 0,
-        focusMinutesToday:
-          profile.last_study_date === today ? profile.focus_minutes_today || 0 : 0,
-        totalFocusMinutes: profile.total_focus_minutes || 0,
-        lastStudyDate: profile.last_study_date || null,
-      };
-      setStudyStats(loaded);
-      saveStatsLocal(loaded);
-    }
-
-    const { data: cloudNotebooks } = await supabase
-      .from("notebooks")
-      .select("id, title, indexed_doc, messages, weak_topics, exam_result, mind_map_result, last_page, updated_at")
-      .eq("user_id", activeUser.id)
-      .order("updated_at", { ascending: false })
-      .limit(20);
-
-    if (cloudNotebooks && cloudNotebooks.length > 0) {
-      const mapped: StudySession[] = cloudNotebooks.map((row) => ({
-        id: row.id,
-        title: row.title,
-        updatedAt: new Date(row.updated_at).getTime(),
-        indexedDoc: row.indexed_doc || null,
-        messages: row.messages || [],
-        weakTopics: row.weak_topics || [],
-        examResult: row.exam_result || null,
-        mindMapResult: row.mind_map_result || null,
-        lastPage: row.last_page || 1,
-      }));
-      setSessions(mapped);
+      // 1. Read any local guest stats so we can merge them instead of overwriting
+      let localStats: StudyStats = DEFAULT_STATS;
       try {
-        localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(mapped));
+        const rawStats = localStorage.getItem(STATS_STORAGE_KEY);
+        if (rawStats) localStats = JSON.parse(rawStats);
       } catch {
-        // ignore quota errors
+        // ignore
       }
-    }
-  }, [saveStatsLocal]);
+
+      const { data: profile } = await supabase
+        .from("profiles")
+        .select("streak_count, focus_minutes_today, total_focus_minutes, last_study_date")
+        .eq("id", activeUser.id)
+        .maybeSingle();
+
+      const cloudTodayMins =
+        profile?.last_study_date === today ? profile.focus_minutes_today || 0 : 0;
+      const localTodayMins =
+        localStats.lastStudyDate === today ? localStats.focusMinutesToday || 0 : 0;
+
+      const mergedStats: StudyStats = {
+        streakCount: Math.max(profile?.streak_count || 0, localStats.streakCount || 0),
+        focusMinutesToday: Math.max(cloudTodayMins, localTodayMins),
+        totalFocusMinutes: Math.max(
+          profile?.total_focus_minutes || 0,
+          localStats.totalFocusMinutes || 0
+        ),
+        lastStudyDate:
+          localStats.lastStudyDate === today || profile?.last_study_date === today
+            ? today
+            : profile?.last_study_date || localStats.lastStudyDate || null,
+      };
+
+      setStudyStats(mergedStats);
+      saveStatsLocal(mergedStats);
+      await supabase.from("profiles").upsert({
+        id: activeUser.id,
+        email: activeUser.email,
+        streak_count: mergedStats.streakCount,
+        focus_minutes_today: mergedStats.focusMinutesToday,
+        total_focus_minutes: mergedStats.totalFocusMinutes,
+        last_study_date: mergedStats.lastStudyDate,
+        updated_at: new Date().toISOString(),
+      });
+
+      // 2. Read local guest notebooks and merge with cloud notebooks by ID
+      let localNotebooks: StudySession[] = [];
+      try {
+        const rawSessions = localStorage.getItem(SESSIONS_STORAGE_KEY);
+        if (rawSessions) localNotebooks = JSON.parse(rawSessions);
+      } catch {
+        // ignore
+      }
+
+      const { data: cloudNotebooks } = await supabase
+        .from("notebooks")
+        .select(
+          "id, title, indexed_doc, messages, weak_topics, exam_result, mind_map_result, last_page, updated_at"
+        )
+        .eq("user_id", activeUser.id)
+        .order("updated_at", { ascending: false })
+        .limit(20);
+
+      const mergedMap = new Map<string, StudySession>();
+      const localOnlyToUpload: StudySession[] = [];
+
+      if (cloudNotebooks) {
+        for (const row of cloudNotebooks) {
+          mergedMap.set(row.id, {
+            id: row.id,
+            title: row.title,
+            updatedAt: new Date(row.updated_at).getTime(),
+            indexedDoc: row.indexed_doc || null,
+            messages: row.messages || [],
+            weakTopics: row.weak_topics || [],
+            examResult: row.exam_result || null,
+            mindMapResult: row.mind_map_result || null,
+            lastPage: row.last_page || 1,
+          });
+        }
+      }
+
+      for (const local of localNotebooks) {
+        const existing = mergedMap.get(local.id);
+        if (!existing) {
+          mergedMap.set(local.id, local);
+          localOnlyToUpload.push(local);
+        } else if (local.weakTopics?.length) {
+          // Union weak spots so none are lost
+          const combined = Array.from(
+            new Set([...(existing.weakTopics || []), ...local.weakTopics])
+          );
+          mergedMap.set(local.id, { ...existing, weakTopics: combined });
+        }
+      }
+
+      // Upload any guest-only notebooks to Supabase
+      for (const nb of localOnlyToUpload) {
+        await supabase.from("notebooks").upsert({
+          id: nb.id,
+          user_id: activeUser.id,
+          title: nb.title,
+          indexed_doc: nb.indexedDoc,
+          messages: nb.messages,
+          weak_topics: nb.weakTopics,
+          exam_result: nb.examResult,
+          mind_map_result: nb.mindMapResult,
+          last_page: nb.lastPage || 1,
+          updated_at: new Date(nb.updatedAt || Date.now()).toISOString(),
+        });
+      }
+
+      const mergedList = Array.from(mergedMap.values())
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 20);
+
+      if (mergedList.length > 0) {
+        setSessions(mergedList);
+        try {
+          localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(mergedList));
+        } catch {
+          // ignore quota errors
+        }
+      }
+    },
+    [saveStatsLocal]
+  );
 
   useEffect(() => {
     if (!supabase) return;
@@ -623,6 +705,19 @@ export default function Home() {
     setAuthLoading(true);
     setAuthMessage(null);
     try {
+      if (authMode === "forgot") {
+        const { error } = await supabase.auth.resetPasswordForEmail(authEmail.trim(), {
+          redirectTo: typeof window !== "undefined" ? `${window.location.origin}` : undefined,
+        });
+        if (error) setAuthMessage({ type: "error", text: error.message });
+        else {
+          setAuthMessage({
+            type: "success",
+            text: "Password reset link sent! Check your email inbox.",
+          });
+        }
+        return;
+      }
       if (authMode === "signin") {
         const { error } = await supabase.auth.signInWithPassword({
           email: authEmail.trim(),
@@ -1643,11 +1738,17 @@ const PdfPaneBody = (pageToShow: number) => (
             
               <div className="flex items-start justify-between gap-2">
                 <div>
-                  <h2 className="font-serif-display text-xl font-medium text-[#1F2421]">
-                    {authMode === "signin" ? "Welcome back" : "Create your account"}
+                <h2 className="font-serif-display text-xl font-medium text-[#1F2421]">
+                    {authMode === "signin"
+                      ? "Welcome back"
+                      : authMode === "signup"
+                      ? "Create your account"
+                      : "Reset password"}
                   </h2>
                   <p className="text-xs text-[#6B706C] mt-0.5">
-                    Sync your streak, focus minutes, and notebooks across devices.
+                    {authMode === "forgot"
+                      ? "Enter your email and we'll send you a reset link."
+                      : "Sync your streak, focus minutes, and notebooks across devices."}
                   </p>
                 </div>
                 <button
@@ -1661,7 +1762,9 @@ const PdfPaneBody = (pageToShow: number) => (
 
               <form onSubmit={handleAuthSubmit} className="space-y-3">
                 <div>
-                  <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">Email</label>
+                  <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">
+                    Email
+                  </label>
                   <input
                     type="email"
                     required
@@ -1671,18 +1774,37 @@ const PdfPaneBody = (pageToShow: number) => (
                     className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
                   />
                 </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">Password</label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    value={authPassword}
-                    onChange={(e) => setAuthPassword(e.target.value)}
-                    placeholder="At least 6 characters"
-                    className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
-                  />
-                </div>
+
+                {authMode !== "forgot" && (
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[11px] font-semibold text-[#4C524E]">
+                        Password
+                      </label>
+                      {authMode === "signin" && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthMode("forgot");
+                            setAuthMessage(null);
+                          }}
+                          className="text-[11px] font-medium text-[#2F5D50] hover:underline"
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={authPassword}
+                      onChange={(e) => setAuthPassword(e.target.value)}
+                      placeholder="At least 6 characters"
+                      className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                )}
 
                 {authMessage && (
                   <div
@@ -1702,7 +1824,11 @@ const PdfPaneBody = (pageToShow: number) => (
                   className="w-full rounded-xl bg-[#2F5D50] hover:bg-[#264D42] disabled:bg-[#C9CFCB] py-2.5 text-xs font-semibold text-white flex items-center justify-center gap-2 transition"
                 >
                   {authLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {authMode === "signin" ? "Sign in" : "Create account"}
+                  {authMode === "signin"
+                    ? "Sign in"
+                    : authMode === "signup"
+                    ? "Create account"
+                    : "Send reset link"}
                 </button>
               </form>
 
