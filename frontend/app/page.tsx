@@ -399,7 +399,8 @@ export default function Home() {
   // Optional Supabase Auth + Synced Study Stats
   const [user, setUser] = useState<User | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authMode, setAuthMode] = useState<"signin" | "signup" | "forgot">("signin");  const [authEmail, setAuthEmail] = useState("");
+  const [authMode, setAuthMode] = useState<"signin" | "signup" | "forgot" | "reset">("signin");
+  const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
   const [authMessage, setAuthMessage] = useState<{ type: "error" | "success"; text: string } | null>(null);
@@ -638,12 +639,15 @@ export default function Home() {
         if (!existing) {
           mergedMap.set(local.id, local);
           localOnlyToUpload.push(local);
-        } else if (local.weakTopics?.length) {
-          // Union weak spots so none are lost
-          const combined = Array.from(
-            new Set([...(existing.weakTopics || []), ...local.weakTopics])
+        } else {
+          const combinedWeakTopics = Array.from(
+            new Set([...(existing.weakTopics || []), ...(local.weakTopics || [])])
           );
-          mergedMap.set(local.id, { ...existing, weakTopics: combined });
+          const localIsNewer = (local.updatedAt || 0) > (existing.updatedAt || 0);
+          const winner = localIsNewer ? local : existing;
+          const mergedNotebook = { ...winner, weakTopics: combinedWeakTopics };
+          mergedMap.set(local.id, mergedNotebook);
+          if (localIsNewer) localOnlyToUpload.push(mergedNotebook);
         }
       }
 
@@ -686,7 +690,13 @@ export default function Home() {
       setUser(activeUser);
       if (activeUser) loadCloudData(activeUser);
     });
-    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "PASSWORD_RECOVERY") {
+        setAuthMode("reset");
+        setAuthMessage(null);
+        setAuthPassword("");
+        setAuthModalOpen(true);
+      }
       const activeUser = session?.user ?? null;
       setUser(activeUser);
       if (activeUser) loadCloudData(activeUser);
@@ -705,6 +715,19 @@ export default function Home() {
     setAuthLoading(true);
     setAuthMessage(null);
     try {
+      if (authMode === "reset") {
+        const { error } = await supabase.auth.updateUser({ password: authPassword });
+        if (error) setAuthMessage({ type: "error", text: error.message });
+        else {
+          setAuthMessage({ type: "success", text: "Password updated! You're all set." });
+          setAuthPassword("");
+          setTimeout(() => {
+            setAuthModalOpen(false);
+            setAuthMode("signin");
+          }, 1200);
+        }
+        return;
+      }
       if (authMode === "forgot") {
         const { error } = await supabase.auth.resetPasswordForEmail(authEmail.trim(), {
           redirectTo: typeof window !== "undefined" ? `${window.location.origin}` : undefined,
@@ -747,10 +770,20 @@ export default function Home() {
     }
   };
 
-  const handleSignOut = async () => {
+const handleSignOut = async () => {
     if (!supabase) return;
     await supabase.auth.signOut();
+    try {
+      localStorage.removeItem(SESSIONS_STORAGE_KEY);
+      localStorage.removeItem(STATS_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
     setUser(null);
+    setSessions([]);
+    setStudyStats(DEFAULT_STATS);
+    setCloudPdfUrl(null);
+    handleNewSession();
   };
 
   // Apply Warm Lamp mode to <html>
@@ -966,7 +999,7 @@ export default function Home() {
       const storagePath = `${user.id}/${session.id}.pdf`;
       supabase.storage
         .from("pdfs")
-        .createSignedUrl(storagePath, 3600)
+        .createSignedUrl(storagePath, 86400)
         .then(({ data }) => {
           if (data?.signedUrl) setCloudPdfUrl(data.signedUrl);
         });
@@ -974,13 +1007,13 @@ export default function Home() {
     setActiveTab("chat");
     setSidebarOpen(false);
   };
-
-  const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
+const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     e.stopPropagation();
     const remaining = sessions.filter((s) => s.id !== sessionId);
     persistSessions(remaining);
     if (supabase && user) {
       await supabase.from("notebooks").delete().eq("user_id", user.id).eq("id", sessionId);
+      await supabase.storage.from("pdfs").remove([`${user.id}/${sessionId}.pdf`]);
     }
     if (sessionId === currentSessionId) {
       if (remaining.length > 0) handleSelectSession(remaining[0]);
@@ -1058,10 +1091,15 @@ export default function Home() {
     setSelectedFile(file);
     setUploadStatus({ type: "idle", text: "" });
   };
-
   const handleUpload = async () => {
     if (!selectedFile) return;
-
+    if (selectedFile.size > 50 * 1024 * 1024) {
+      setUploadStatus({
+        type: "error",
+        text: "PDF must be 50 MB or smaller for cloud storage.",
+      });
+      return;
+    }
     let targetSessionId = currentSessionId;
     if (indexedDoc && indexedDoc.filename !== selectedFile.name) {
       targetSessionId = crypto.randomUUID();
@@ -1106,7 +1144,7 @@ export default function Home() {
           });
           const { data: signed } = await supabase.storage
             .from("pdfs")
-            .createSignedUrl(storagePath, 3600);
+            .createSignedUrl(storagePath, 86400);
           setCloudPdfUrl(signed?.signedUrl || null);
         } else {
           setCloudPdfUrl(null);
@@ -1743,11 +1781,15 @@ const PdfPaneBody = (pageToShow: number) => (
                       ? "Welcome back"
                       : authMode === "signup"
                       ? "Create your account"
+                      : authMode === "reset"
+                      ? "Set new password"
                       : "Reset password"}
                   </h2>
                   <p className="text-xs text-[#6B706C] mt-0.5">
                     {authMode === "forgot"
                       ? "Enter your email and we'll send you a reset link."
+                      : authMode === "reset"
+                      ? "Enter your new password below."
                       : "Sync your streak, focus minutes, and notebooks across devices."}
                   </p>
                 </div>
@@ -1761,20 +1803,21 @@ const PdfPaneBody = (pageToShow: number) => (
               </div>
 
               <form onSubmit={handleAuthSubmit} className="space-y-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">
-                    Email
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={authEmail}
-                    onChange={(e) => setAuthEmail(e.target.value)}
-                    placeholder="you@example.com"
-                    className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
-                  />
-                </div>
-
+                {authMode !== "reset" && (
+                  <div>
+                    <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">
+                      Email
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      value={authEmail}
+                      onChange={(e) => setAuthEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                )}
                 {authMode !== "forgot" && (
                   <div>
                     <div className="flex items-center justify-between mb-1">
@@ -1828,6 +1871,8 @@ const PdfPaneBody = (pageToShow: number) => (
                     ? "Sign in"
                     : authMode === "signup"
                     ? "Create account"
+                    : authMode === "reset"
+                    ? "Update password"
                     : "Send reset link"}
                 </button>
               </form>
