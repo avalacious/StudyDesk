@@ -792,20 +792,20 @@ const handleSignOut = async () => {
     document.documentElement.classList.toggle("lamp-mode", lampMode);
   }, [lampMode]);
 
-  // Pomodoro tick (logs focus session when it hits 00:00)
+  // Pomodoro tick using real wall-clock endTime (accurate even in background tabs)
   useEffect(() => {
     if (!timerRunning) return;
+    const endTime = Date.now() + timerSeconds * 1000;
     const id = setInterval(() => {
-      setTimerSeconds((prev) => {
-        if (prev <= 1) {
-          setTimerRunning(false);
-          recordFocusSession(timerMinutes);
-          return 0;
-        }
-        return prev - 1;
-      });
+      const remaining = Math.max(0, Math.round((endTime - Date.now()) / 1000));
+      setTimerSeconds(remaining);
+      if (remaining === 0) {
+        setTimerRunning(false);
+        recordFocusSession(timerMinutes);
+      }
     }, 1000);
     return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timerRunning, timerMinutes, recordFocusSession]);
 
   const applyTimerMinutes = (mins: number) => {
@@ -914,21 +914,24 @@ const handleSignOut = async () => {
     });
 
     if (supabase && user) {
-      supabase
-        .from("notebooks")
-        .upsert({
-          id: currentSessionId,
-          user_id: user.id,
-          title,
-          indexed_doc: indexedDoc,
-          messages,
-          weak_topics: weakTopics,
-          exam_result: examResult,
-          mind_map_result: mindMapResult,
-          last_page: lastPage,
-          updated_at: new Date().toISOString(),
-        })
-        .then(() => {});
+      const timeoutId = setTimeout(() => {
+        supabase
+          .from("notebooks")
+          .upsert({
+            id: currentSessionId,
+            user_id: user.id,
+            title,
+            indexed_doc: indexedDoc,
+            messages,
+            weak_topics: weakTopics,
+            exam_result: examResult,
+            mind_map_result: mindMapResult,
+            last_page: lastPage,
+            updated_at: new Date().toISOString(),
+          })
+          .then(() => {});
+      }, 800);
+      return () => clearTimeout(timeoutId);
     }
   }, [currentSessionId, indexedDoc, messages, weakTopics, examResult, mindMapResult, lastPage, safeSaveSessions, user]);
 
@@ -1136,22 +1139,35 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
           pages: data.pages_extracted,
           chunks: data.chunks_created,
         });
+       let cloudNote = "";
         if (supabase && user) {
           const storagePath = `${user.id}/${targetSessionId}.pdf`;
-          await supabase.storage.from("pdfs").upload(storagePath, selectedFile, {
-            upsert: true,
-            contentType: "application/pdf",
-          });
-          const { data: signed } = await supabase.storage
+          const { error: uploadError } = await supabase.storage
             .from("pdfs")
-            .createSignedUrl(storagePath, 86400);
-          setCloudPdfUrl(signed?.signedUrl || null);
+            .upload(storagePath, selectedFile, {
+              upsert: true,
+              contentType: "application/pdf",
+            });
+          if (uploadError) {
+            console.error("Supabase PDF upload failed:", uploadError);
+            cloudNote = " (Local only — cloud backup failed)";
+            setCloudPdfUrl(null);
+          } else {
+            const { data: signed, error: signError } = await supabase.storage
+              .from("pdfs")
+              .createSignedUrl(storagePath, 86400);
+            if (signError) console.error("Signed URL error:", signError);
+            setCloudPdfUrl(signed?.signedUrl || null);
+          }
         } else {
           setCloudPdfUrl(null);
         }
         setSelectedFile(null);
         setLastPage(1);
-        setUploadStatus({ type: "success", text: `Ready — ${data.pages_extracted} pages added.` });
+        setUploadStatus({
+          type: "success",
+          text: `Ready — ${data.pages_extracted} pages added.${cloudNote}`,
+        });
         setSidebarOpen(false);
         if (splitDesk) openCitation(1);
       }
@@ -1192,9 +1208,20 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
       const data = await res.json();
 
       if (!res.ok) {
+        const detail = String(data.detail || "Something went wrong.");
+        const isMissingIndex =
+          res.status === 404 ||
+          detail.toLowerCase().includes("no document") ||
+          detail.toLowerCase().includes("not found") ||
+          detail.toLowerCase().includes("upload a pdf");
         setMessages((prev) => [
           ...prev,
-          { role: "assistant", content: `Error: ${data.detail || "Something went wrong."}` },
+          {
+            role: "assistant",
+            content: isMissingIndex
+              ? "This notebook's PDF isn't loaded into the backend search index yet. Re-upload the PDF from the sidebar to re-index it for AI chat, Teach Back, and Exam Prep."
+              : `Error: ${detail}`,
+          },
         ]);
       } else {
         setMessages((prev) => [
@@ -1705,6 +1732,7 @@ const PdfPaneBody = (pageToShow: number) => (
           <button
             type="button"
             onClick={() => {
+              setAuthMode("signin");
               setAuthMessage(null);
               setAuthModalOpen(true);
             }}
@@ -1756,13 +1784,17 @@ const PdfPaneBody = (pageToShow: number) => (
 
       {/* Optional Sign-In / Sign-Up Modal */}
      <AnimatePresence>
-        {authModalOpen && (
+      {authModalOpen && (
           <>
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setAuthModalOpen(false)}
+              onClick={() => {
+                setAuthModalOpen(false);
+                setAuthMode("signin");
+                setAuthMessage(null);
+              }}
               className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[2px]"
             />
             <div className="fixed inset-0 z-50 flex items-center justify-center p-4 pointer-events-none">
@@ -1772,36 +1804,37 @@ const PdfPaneBody = (pageToShow: number) => (
                 exit={{ opacity: 0, scale: 0.96, y: 8 }}
                 className="pointer-events-auto w-full max-w-sm rounded-2xl border border-[#E4E0D6] bg-white p-6 shadow-2xl space-y-4"
               >
-
-            
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                <h2 className="font-serif-display text-xl font-medium text-[#1F2421]">
-                    {authMode === "signin"
-                      ? "Welcome back"
-                      : authMode === "signup"
-                      ? "Create your account"
-                      : authMode === "reset"
-                      ? "Set new password"
-                      : "Reset password"}
-                  </h2>
-                  <p className="text-xs text-[#6B706C] mt-0.5">
-                    {authMode === "forgot"
-                      ? "Enter your email and we'll send you a reset link."
-                      : authMode === "reset"
-                      ? "Enter your new password below."
-                      : "Sync your streak, focus minutes, and notebooks across devices."}
-                  </p>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-serif-display text-xl font-medium text-[#1F2421]">
+                      {authMode === "signin"
+                        ? "Welcome back"
+                        : authMode === "signup"
+                        ? "Create your account"
+                        : authMode === "reset"
+                        ? "Set new password"
+                        : "Reset password"}
+                    </h2>
+                    <p className="text-xs text-[#6B706C] mt-0.5">
+                      {authMode === "forgot"
+                        ? "Enter your email and we'll send you a reset link."
+                        : authMode === "reset"
+                        ? "Enter your new password below."
+                        : "Sync your streak, focus minutes, and notebooks across devices."}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthModalOpen(false);
+                      setAuthMode("signin");
+                      setAuthMessage(null);
+                    }}
+                    className="rounded-lg p-1 text-[#707570] hover:bg-[#EEECE5]"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setAuthModalOpen(false)}
-                  className="rounded-lg p-1 text-[#707570] hover:bg-[#EEECE5]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
               <form onSubmit={handleAuthSubmit} className="space-y-3">
                 {authMode !== "reset" && (
                   <div>
@@ -2581,7 +2614,24 @@ const PdfPaneBody = (pageToShow: number) => (
                   </div>
 
                   {retestError && <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-700">{retestError}</div>}
-
+                  {cardMode && !retestLoading && retestQuiz.length === 0 && (
+                    <div className={`rounded-2xl border border-[#CFE0D9] bg-[#F2F7F4] p-7 text-center space-y-3 ${CARD_SHADOW}`}>
+                      <CheckCircle2 className="h-8 w-8 text-[#2F5D50] mx-auto" />
+                      <h3 className="font-serif-display text-lg font-medium text-[#1F2421]">
+                        All caught up!
+                      </h3>
+                      <p className="text-xs text-[#4C524E]">
+                        You cleared every card in this deck. Nice work!
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setCardMode(false)}
+                        className="rounded-full bg-[#2F5D50] hover:bg-[#264D42] px-4 py-1.5 text-xs font-semibold text-white transition"
+                      >
+                        Back to Weak Spots
+                      </button>
+                    </div>
+                  )}
                   {/* 3D Flashcard Deck View */}
                   {retestQuiz.length > 0 && cardMode && currentCard && (
                     <div className="space-y-4">
