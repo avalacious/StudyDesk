@@ -476,6 +476,22 @@ export default function Home() {
   useEffect(() => {
     currentSessionIdRef.current = currentSessionId;
   }, [currentSessionId]);
+  // Refresh signed PDF URL whenever the tab becomes visible again
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      if (!supabase || !user || !currentSessionId || !indexedDoc) return;
+      const storagePath = `${user.id}/${currentSessionId}.pdf`;
+      supabase.storage
+        .from("pdfs")
+        .createSignedUrl(storagePath, 86400)
+        .then(({ data }) => {
+          if (data?.signedUrl) setCloudPdfUrl(data.signedUrl);
+        });
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [user, currentSessionId, indexedDoc]);
   const getSessionId = useCallback(() => currentSessionId || "default", [currentSessionId]);
 
   const saveStatsLocal = useCallback((next: StudyStats) => {
@@ -932,7 +948,9 @@ const handleSignOut = async () => {
             last_page: lastPage,
             updated_at: new Date().toISOString(),
           })
-          .then(() => {});
+          .then(({ error }) => {
+            if (error) console.error("Notebook sync failed:", error);
+          });
       }, 800);
       return () => clearTimeout(timeoutId);
     }
@@ -1013,7 +1031,8 @@ const handleSignOut = async () => {
     setActiveTab("chat");
     setSidebarOpen(false);
   };
-const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
+
+  const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     e.stopPropagation();
     const remaining = sessions.filter((s) => s.id !== sessionId);
     persistSessions(remaining);
@@ -1097,8 +1116,16 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     setSelectedFile(file);
     setUploadStatus({ type: "idle", text: "" });
   };
+
   const handleUpload = async () => {
     if (!selectedFile || uploading) return;
+    if (
+      selectedFile.type !== "application/pdf" &&
+      !selectedFile.name.toLowerCase().endsWith(".pdf")
+    ) {
+      setUploadStatus({ type: "error", text: "Please upload a valid PDF file." });
+      return;
+    }
     if (selectedFile.size > 50 * 1024 * 1024) {
       setUploadStatus({
         type: "error",
@@ -1137,12 +1164,20 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
       if (!res.ok) {
         setUploadStatus({ type: "error", text: data.detail || "Upload failed." });
       } else {
+        if (!data.pages_extracted || data.pages_extracted === 0) {
+          setUploadStatus({
+            type: "error",
+            text: "No readable text found — this may be a scanned or image-only PDF.",
+          });
+          setUploading(false);
+          return;
+        }
         setIndexedDoc({
           filename: data.filename,
           pages: data.pages_extracted,
           chunks: data.chunks_created,
         });
-       let cloudNote = "";
+        let cloudNote = "";
         if (supabase && user) {
           const storagePath = `${user.id}/${targetSessionId}.pdf`;
           const { error: uploadError } = await supabase.storage
@@ -1238,12 +1273,16 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
       if (currentSessionIdRef.current !== requestSessionId) return;
       setMessages((prev) => [
         ...prev,
-        { role: "assistant", content: "Couldn't reach the backend at `http://127.0.0.1:8000`." },
+        {
+          role: "assistant",
+          content: "Couldn't reach the study assistant backend. Please check your connection and try again.",
+        },
       ]);
     } finally {
       if (currentSessionIdRef.current === requestSessionId) setAsking(false);
     }
   };
+
   const handleAsk = (e: React.FormEvent) => {
     e.preventDefault();
     sendQuestion(question);
@@ -1287,7 +1326,7 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     setTeachLoading(true);
     setTeachError("");
     setTeachResult(null);
-
+    const requestSessionId = getSessionId();
     try {
       const res = await fetch(`${API_BASE_URL}/api/teach-back`, {
         method: "POST",
@@ -1295,10 +1334,11 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
         body: JSON.stringify({
           topic: teachTopic.trim(),
           explanation: teachExplanation.trim(),
-          session_id: getSessionId(),
+          session_id: requestSessionId,
         }),
       });
       const data = await res.json();
+      if (currentSessionIdRef.current !== requestSessionId) return;
       if (!res.ok) setTeachError(data.detail || "Could not grade explanation.");
       else {
         setTeachResult(data);
@@ -1309,9 +1349,10 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
         }
       }
     } catch {
+      if (currentSessionIdRef.current !== requestSessionId) return;
       setTeachError("Couldn't reach the backend.");
     } finally {
-      setTeachLoading(false);
+      if (currentSessionIdRef.current === requestSessionId) setTeachLoading(false);
     }
   };
 
@@ -1323,6 +1364,7 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     setRetestAnswers({});
     setCardIndex(0);
     setCardFlipped(false);
+    const requestSessionId = getSessionId();
 
     try {
       const res = await fetch(`${API_BASE_URL}/api/weak-spot-quiz`, {
@@ -1330,17 +1372,19 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           weak_topics: weakTopics,
-          session_id: getSessionId(),
+          session_id: requestSessionId,
           count: Math.min(Math.max(weakTopics.length, 3), 8),
         }),
       });
       const data = await res.json();
+      if (currentSessionIdRef.current !== requestSessionId) return;
       if (!res.ok) setRetestError(data.detail || "Could not create quiz.");
       else setRetestQuiz(data.quiz || []);
     } catch {
+      if (currentSessionIdRef.current !== requestSessionId) return;
       setRetestError("Couldn't reach the backend.");
     } finally {
-      setRetestLoading(false);
+      if (currentSessionIdRef.current === requestSessionId) setRetestLoading(false);
     }
   };
 
@@ -1359,23 +1403,26 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     setExamLoading(true);
     setExamError("");
     setExamResult(null);
+    const requestSessionId = getSessionId();
 
     try {
       const res = await fetch(`${API_BASE_URL}/api/exam-predictor`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          session_id: getSessionId(),
+          session_id: requestSessionId,
           syllabus_or_pyqs: syllabusInput,
         }),
       });
       const data = await res.json();
+      if (currentSessionIdRef.current !== requestSessionId) return;
       if (!res.ok) setExamError(data.detail || "Could not build exam sheet.");
       else setExamResult(data);
     } catch {
+      if (currentSessionIdRef.current !== requestSessionId) return;
       setExamError("Couldn't reach the backend.");
     } finally {
-      setExamLoading(false);
+      if (currentSessionIdRef.current === requestSessionId) setExamLoading(false);
     }
   };
 
@@ -1423,17 +1470,19 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     setMindMapError("");
     setMindMapResult(null);
     setMindMapSvg("");
+    const requestSessionId = getSessionId();
 
     try {
       const res = await fetch(`${API_BASE_URL}/api/mind-map`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          session_id: getSessionId(),
+          session_id: requestSessionId,
           focus_topic: mindMapFocus,
         }),
       });
       const data = await res.json();
+      if (currentSessionIdRef.current !== requestSessionId) return;
       if (!res.ok) setMindMapError(data.detail || "Could not build mind map.");
       else {
         setMindMapResult(data);
@@ -1444,9 +1493,10 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
         }
       }
     } catch {
+      if (currentSessionIdRef.current !== requestSessionId) return;
       setMindMapError("Couldn't reach the backend.");
     } finally {
-      setMindMapLoading(false);
+      if (currentSessionIdRef.current === requestSessionId) setMindMapLoading(false);
     }
   };
 
@@ -1497,7 +1547,7 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
   };
 
   // Direct PDF Highlight-and-Ask viewer using react-pdf (PDF.js)
-const PdfPaneBody = (pageToShow: number) => (
+  const PdfPaneBody = (pageToShow: number) => (
     <PdfHighlightViewer
       url={cloudPdfUrl || `${API_BASE_URL}/api/pdf/${getSessionId()}`}
       pageNumber={pageToShow}
@@ -1788,14 +1838,15 @@ const PdfPaneBody = (pageToShow: number) => (
       </AnimatePresence>
 
       {/* Optional Sign-In / Sign-Up Modal */}
-     <AnimatePresence>
-      {authModalOpen && (
+      <AnimatePresence>
+        {authModalOpen && (
           <>
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => {
+                if (authMode === "reset") return;
                 setAuthModalOpen(false);
                 setAuthMode("signin");
                 setAuthMessage(null);
@@ -1840,95 +1891,95 @@ const PdfPaneBody = (pageToShow: number) => (
                     <X className="h-4 w-4" />
                   </button>
                 </div>
-              <form onSubmit={handleAuthSubmit} className="space-y-3">
-                {authMode !== "reset" && (
-                  <div>
-                    <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">
-                      Email
-                    </label>
-                    <input
-                      type="email"
-                      required
-                      value={authEmail}
-                      onChange={(e) => setAuthEmail(e.target.value)}
-                      placeholder="you@example.com"
-                      className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
-                    />
-                  </div>
-                )}
-                {authMode !== "forgot" && (
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="block text-[11px] font-semibold text-[#4C524E]">
-                        Password
+                <form onSubmit={handleAuthSubmit} className="space-y-3">
+                  {authMode !== "reset" && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-[#4C524E] mb-1">
+                        Email
                       </label>
-                      {authMode === "signin" && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAuthMode("forgot");
-                            setAuthMessage(null);
-                          }}
-                          className="text-[11px] font-medium text-[#2F5D50] hover:underline"
-                        >
-                          Forgot password?
-                        </button>
-                      )}
+                      <input
+                        type="email"
+                        required
+                        value={authEmail}
+                        onChange={(e) => setAuthEmail(e.target.value)}
+                        placeholder="you@example.com"
+                        className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
+                      />
                     </div>
-                    <input
-                      type="password"
-                      required
-                      minLength={6}
-                      value={authPassword}
-                      onChange={(e) => setAuthPassword(e.target.value)}
-                      placeholder="At least 6 characters"
-                      className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
-                    />
-                  </div>
-                )}
+                  )}
+                  {authMode !== "forgot" && (
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="block text-[11px] font-semibold text-[#4C524E]">
+                          Password
+                        </label>
+                        {authMode === "signin" && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAuthMode("forgot");
+                              setAuthMessage(null);
+                            }}
+                            className="text-[11px] font-medium text-[#2F5D50] hover:underline"
+                          >
+                            Forgot password?
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="password"
+                        required
+                        minLength={6}
+                        value={authPassword}
+                        onChange={(e) => setAuthPassword(e.target.value)}
+                        placeholder="At least 6 characters"
+                        className="w-full rounded-xl border border-[#DDD8CC] bg-[#FAF9F6] px-3.5 py-2 text-sm text-[#1F2421] focus:border-[#2F5D50] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                  )}
 
-                {authMessage && (
-                  <div
-                    className={`rounded-xl px-3 py-2 text-xs ${
-                      authMessage.type === "error"
-                        ? "bg-red-50 text-red-700 border border-red-200"
-                        : "bg-[#EBF2EF] text-[#264D42] border border-[#CFE0D9]"
-                    }`}
+                  {authMessage && (
+                    <div
+                      className={`rounded-xl px-3 py-2 text-xs ${
+                        authMessage.type === "error"
+                          ? "bg-red-50 text-red-700 border border-red-200"
+                          : "bg-[#EBF2EF] text-[#264D42] border border-[#CFE0D9]"
+                      }`}
+                    >
+                      {authMessage.text}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={authLoading}
+                    className="w-full rounded-xl bg-[#2F5D50] hover:bg-[#264D42] disabled:bg-[#C9CFCB] py-2.5 text-xs font-semibold text-white flex items-center justify-center gap-2 transition"
                   >
-                    {authMessage.text}
-                  </div>
-                )}
+                    {authLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {authMode === "signin"
+                      ? "Sign in"
+                      : authMode === "signup"
+                      ? "Create account"
+                      : authMode === "reset"
+                      ? "Update password"
+                      : "Send reset link"}
+                  </button>
+                </form>
 
-                <button
-                  type="submit"
-                  disabled={authLoading}
-                  className="w-full rounded-xl bg-[#2F5D50] hover:bg-[#264D42] disabled:bg-[#C9CFCB] py-2.5 text-xs font-semibold text-white flex items-center justify-center gap-2 transition"
-                >
-                  {authLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {authMode === "signin"
-                    ? "Sign in"
-                    : authMode === "signup"
-                    ? "Create account"
-                    : authMode === "reset"
-                    ? "Update password"
-                    : "Send reset link"}
-                </button>
-              </form>
-
-              <p className="text-center text-xs text-[#6B706C]">
-                {authMode === "signin" ? "New to StudyDesk?" : "Already have an account?"}{" "}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode((m) => (m === "signin" ? "signup" : "signin"));
-                    setAuthMessage(null);
-                  }}
-                  className="font-semibold text-[#2F5D50] hover:underline"
-                >
-                  {authMode === "signin" ? "Create account" : "Sign in"}
-                </button>
-              </p>
-            </motion.div>
+                <p className="text-center text-xs text-[#6B706C]">
+                  {authMode === "signin" ? "New to StudyDesk?" : "Already have an account?"}{" "}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode((m) => (m === "signin" ? "signup" : "signin"));
+                      setAuthMessage(null);
+                    }}
+                    className="font-semibold text-[#2F5D50] hover:underline"
+                  >
+                    {authMode === "signin" ? "Create account" : "Sign in"}
+                  </button>
+                </p>
+              </motion.div>
             </div>
           </>
         )}
