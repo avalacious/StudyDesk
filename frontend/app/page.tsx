@@ -859,7 +859,7 @@ const handleSignOut = async () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (authModalOpen) setAuthModalOpen(false);
+        if (authModalOpen && authMode !== "reset") setAuthModalOpen(false);
         else if (showTimerMenu) setShowTimerMenu(false);
         else if (viewerPage !== null && !splitDesk) setViewerPage(null);
         else if (sidebarOpen) setSidebarOpen(false);
@@ -875,7 +875,7 @@ const handleSignOut = async () => {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [viewerPage, splitDesk, sidebarOpen, activeTab, showTimerMenu, authModalOpen]);
+  }, [viewerPage, splitDesk, sidebarOpen, activeTab, showTimerMenu, authModalOpen, authMode]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1025,7 +1025,9 @@ const handleSignOut = async () => {
         .from("pdfs")
         .createSignedUrl(storagePath, 86400)
         .then(({ data }) => {
-          if (data?.signedUrl) setCloudPdfUrl(data.signedUrl);
+          if (currentSessionIdRef.current === session.id && data?.signedUrl) {
+            setCloudPdfUrl(data.signedUrl);
+          }
         });
     }
     setActiveTab("chat");
