@@ -472,7 +472,10 @@ export default function Home() {
   const chatEndRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLInputElement>(null);
-
+  const currentSessionIdRef = useRef(currentSessionId);
+  useEffect(() => {
+    currentSessionIdRef.current = currentSessionId;
+  }, [currentSessionId]);
   const getSessionId = useCallback(() => currentSessionId || "default", [currentSessionId]);
 
   const saveStatsLocal = useCallback((next: StudyStats) => {
@@ -1095,11 +1098,11 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     setUploadStatus({ type: "idle", text: "" });
   };
   const handleUpload = async () => {
-    if (!selectedFile) return;
+    if (!selectedFile || uploading) return;
     if (selectedFile.size > 50 * 1024 * 1024) {
       setUploadStatus({
         type: "error",
-        text: "PDF must be 50 MB or smaller for cloud storage.",
+        text: "PDF must be 50 MB or smaller.",
       });
       return;
     }
@@ -1182,6 +1185,7 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     const trimmed = text.trim();
     if (!trimmed || asking) return;
     const modeToUse = overrideMode || answerMode;
+    const requestSessionId = getSessionId();
 
     const historyPayload = messages.slice(-6).map((m) => ({
       role: m.role,
@@ -1201,11 +1205,12 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
           question: trimmed,
           mode: modeToUse,
           top_k: 8,
-          session_id: getSessionId(),
+          session_id: requestSessionId,
           history: historyPayload,
         }),
       });
       const data = await res.json();
+      if (currentSessionIdRef.current !== requestSessionId) return;
 
       if (!res.ok) {
         const detail = String(data.detail || "Something went wrong.");
@@ -1230,15 +1235,15 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
         ]);
       }
     } catch {
+      if (currentSessionIdRef.current !== requestSessionId) return;
       setMessages((prev) => [
         ...prev,
         { role: "assistant", content: "Couldn't reach the backend at `http://127.0.0.1:8000`." },
       ]);
     } finally {
-      setAsking(false);
+      if (currentSessionIdRef.current === requestSessionId) setAsking(false);
     }
   };
-
   const handleAsk = (e: React.FormEvent) => {
     e.preventDefault();
     sendQuestion(question);
@@ -1256,7 +1261,7 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
       .reverse()
       .find((m) => m.role === "user");
     const label = prevUser?.content
-      ? prevUser.content.slice(0, 48).replace(/[?]+$/, "")
+      ? prevUser.content.trim().slice(0, 48).replace(/[?]+$/, "").trim()
       : "Review topic";
     addWeakTopic(label);
     setSavedWeakIdx(msgIdx);
@@ -1391,7 +1396,7 @@ const handleDeleteSession = async (e: React.MouseEvent, sessionId: string) => {
     window.mermaid.initialize({
       startOnLoad: false,
       theme: "neutral",
-      securityLevel: "loose",
+      securityLevel: "strict",
       themeVariables: {
         primaryColor: "#F2EBF5",
         primaryTextColor: "#1F2421",
@@ -1987,6 +1992,9 @@ const PdfPaneBody = (pageToShow: number) => (
                   type="button"
                   onClick={() => {
                     setShowTimerMenu(false);
+                    if (!timerRunning && timerSeconds === 0) {
+                      setTimerSeconds(timerMinutes * 60);
+                    }
                     setTimerRunning((r) => !r);
                   }}
                   title={timerRunning ? "Pause timer" : `Start ${timerMinutes}m focus`}
